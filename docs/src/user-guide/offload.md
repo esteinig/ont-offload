@@ -65,7 +65,9 @@ With `sample` or `run`, two runs can map to the same folder (two experiments wit
 ## Verifying on the storage side
 
 ```sh
-ont-offload verify /mnt/nas/ont/exp1/s1/RUN [--source]
+ont-offload verify /mnt/nas/ont/exp1/s1/RUN [--source] [--out <folder>]
 ```
 
 `verify` re-hashes every file against `manifest.sha256`, reports missing, changed and extra files, and checks that `COMPLETE` is present. With `--source` it also re-hashes the source run named in `run.json`. Only when everything matches does it write `VERIFIED.json` (result, manifest digest, files, bytes, host, time); otherwise it exits with 4. `VERIFIED.json` is the receipt that gated source deletion requires with `gate = "storage-verify"` (see [Deleting offloaded runs](cleanup.md)).
+
+With `--out <folder>` (v0.10) the receipt is written into that folder instead, which is created if missing, and nothing is written in the run folder: for example when the share is read-only for the account that verifies, or to collect receipts in one place. The receipt still names the run, so give each run its own folder or the next receipt replaces the last. A folder inside the run is refused (exit 2), because the receipt would then be an extra file at the next `verify`. Gated deletion and `report verify` only read `VERIFIED.json` in the run folder, so a receipt written elsewhere does not let the source run be deleted.

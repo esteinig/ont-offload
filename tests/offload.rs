@@ -174,6 +174,56 @@ fn verify_writes_the_receipt_and_detects_a_changed_file() {
     assert!(!dest.join("VERIFIED.json").exists());
 }
 
+/// Verifies: SRS-VER-006
+#[test]
+fn verify_out_writes_the_receipt_to_another_folder() {
+    let Some(env) = Env::new(true) else { return };
+    let run = env.simulate();
+    env.cmd(&["run", run.to_str().expect("utf8")])
+        .assert()
+        .success();
+    let dest = env.dest_of(&run);
+    let d = dest.to_str().expect("utf8");
+
+    let inside = dest.join("receipts");
+    env.cmd(&["verify", d, "--out", inside.to_str().expect("utf8")])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("inside the run"));
+    assert!(!inside.exists());
+
+    let out = env.dir.path().join("receipts/run1");
+    let o = out.to_str().expect("utf8");
+    env.cmd(&["verify", d, "--source", "--out", o])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "VERIFIED.json written to {o}"
+        )));
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("VERIFIED.json")).expect("receipt"))
+            .expect("json");
+    assert_eq!(receipt["run"], d);
+    assert_eq!(receipt["source_checked"], true);
+    assert!(!dest.join("VERIFIED.json").exists());
+
+    // The run folder itself is the same as no --out.
+    env.cmd(&["verify", d, "--out", d]).assert().success();
+    assert!(dest.join("VERIFIED.json").is_file());
+
+    std::fs::remove_file(out.join("VERIFIED.json")).expect("rm");
+    let victim = std::fs::read_to_string(dest.join("manifest.sha256"))
+        .expect("manifest")
+        .lines()
+        .next()
+        .and_then(|l| l.split_once("  "))
+        .map(|(_, f)| dest.join(f))
+        .expect("a file");
+    std::fs::write(&victim, b"tampered").expect("tamper");
+    env.cmd(&["verify", d, "--out", o]).assert().code(4);
+    assert!(!out.join("VERIFIED.json").exists());
+}
+
 /// Verifies: SRS-GRD-001, SRS-CFG-004
 #[test]
 fn missing_sentinel_exits_2_and_writes_nothing() {

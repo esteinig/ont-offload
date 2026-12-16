@@ -112,6 +112,10 @@ pub enum Command {
         /// service's) against this run's manifest; writes nothing.
         #[arg(long, value_name = "FOLDER")]
         against: Option<PathBuf>,
+        /// Write `VERIFIED.json` into this folder (created if missing)
+        /// instead of the run folder; it may not be inside the run.
+        #[arg(long, short, value_name = "FOLDER", conflicts_with = "against")]
+        out: Option<PathBuf>,
     },
     /// Print the live-state snapshot.
     Status {
@@ -485,6 +489,7 @@ mod tests {
             vec!["ont-offload", "watch", "--until-idle"],
             vec!["ont-offload", "run", "/data/x", "--completed"],
             vec!["ont-offload", "verify", "/mnt/x", "--source"],
+            vec!["ont-offload", "verify", "/mnt/x", "--out", "/tmp/receipts"],
             vec![
                 "ont-offload",
                 "verify",

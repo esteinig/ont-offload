@@ -54,7 +54,8 @@ pub fn execute(cli: &Cli) -> Result<()> {
             run,
             source,
             against: None,
-        } => verify_run(&RealFs, run, *source, out),
+            out: receipt_dir,
+        } => verify_run(&RealFs, run, *source, receipt_dir.as_deref(), out),
         Command::Verify {
             run,
             against: Some(other),
@@ -412,17 +413,26 @@ pub fn compare_copy(fs: &dyn Fs, run: &Path, other: &Path, out: &mut dyn Write) 
     Ok(())
 }
 
-/// `verify <run> [--source]`: re-hash a destination run against its manifest.
+/// `verify <run> [--source] [--out <folder>]`: re-hash a destination run
+/// against its manifest. The receipt goes into the run folder, or into
+/// `receipt_dir` when given.
 ///
-/// Implements: SRS-VER-003, SRS-VER-004
+/// Implements: SRS-VER-003, SRS-VER-004, SRS-VER-006
 ///
 /// # Errors
-/// [`Error::Integrity`] on any difference.
-pub fn verify_run(fs: &dyn Fs, run: &Path, source: bool, out: &mut dyn Write) -> Result<()> {
-    let rep = journal::verify(fs, run, source)?;
+/// [`Error::Integrity`] on any difference; [`Error::Config`] for a
+/// `receipt_dir` inside the run.
+pub fn verify_run(
+    fs: &dyn Fs,
+    run: &Path,
+    source: bool,
+    receipt_dir: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let rep = journal::verify_into(fs, run, source, receipt_dir)?;
     writeln!(
         out,
-        "{}: OK, {} files, {} bytes match manifest {}{}",
+        "{}: OK, {} files, {} bytes match manifest {}{}{}",
         escape_control(&run.to_string_lossy()),
         rep.files,
         rep.bytes,
@@ -431,7 +441,14 @@ pub fn verify_run(fs: &dyn Fs, run: &Path, source: bool, out: &mut dyn Write) ->
             "; source matches too"
         } else {
             ""
-        }
+        },
+        receipt_dir
+            .map(|d| format!(
+                "; {} written to {}",
+                journal::VERIFIED,
+                escape_control(&d.to_string_lossy())
+            ))
+            .unwrap_or_default()
     )?;
     Ok(())
 }

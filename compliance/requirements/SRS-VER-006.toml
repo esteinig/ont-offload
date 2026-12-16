@@ -1,0 +1,13 @@
+id = "SRS-VER-006"
+type = "requirement"
+title = "Verified receipt in another folder"
+status = "draft"
+release = "v0.10"
+text = """
+verify <run> --out <folder> writes VERIFIED.json into the folder (created if missing) instead of the run folder and leaves the run folder as it is; the receipt still names the run. A folder inside the run is refused (exit 2) before anything is hashed, the run folder itself is the same as no --out, and --out cannot be combined with --against. Gated deletion and the verification report read only the receipt in the run folder, so a receipt written elsewhere does not let a source run be deleted.
+"""
+verification = "Integration: the receipt is written to the folder and not to the run; a folder inside the run is refused; a changed file writes no receipt in the folder"
+
+[links]
+allocated_to = ["SWI-JOURNAL", "SWI-CLI"]
+mitigates = ["HAZ-009"]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `verify`: re-hash a destination run against its manifest and, only when
-//! everything matches, write the `VERIFIED.json` receipt.
+//! everything matches, write the `VERIFIED.json` receipt (into the run
+//! folder, or into another folder with `--out`).
 
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,7 @@ fn walk(fs: &dyn Fs, root: &Path) -> Result<Vec<String>> {
 
 /// Re-hash a destination run against its manifest; with `check_source`,
 /// also re-hash the source run recorded in `run.json`. Writes
-/// `VERIFIED.json` only when every check passes.
+/// `VERIFIED.json` into the run folder only when every check passes.
 ///
 /// Implements: SRS-VER-003, SRS-VER-004
 ///
@@ -80,7 +81,31 @@ fn walk(fs: &dyn Fs, root: &Path) -> Result<Vec<String>> {
 /// [`Error::Integrity`] on any difference (the report is logged first);
 /// I/O errors.
 pub fn verify(fs: &dyn Fs, run: &Path, check_source: bool) -> Result<VerifyReport> {
+    verify_into(fs, run, check_source, None)
+}
+
+/// [`verify`], writing `VERIFIED.json` into `receipt_dir` (created if
+/// missing) instead of the run folder when it is given. The run folder is
+/// then left as it is. A `receipt_dir` inside the run is refused before
+/// anything is hashed: the receipt would be an extra file at the next
+/// verify. The run folder itself is allowed and is the same as none.
+///
+/// Implements: SRS-VER-003, SRS-VER-004, SRS-VER-006
+///
+/// # Errors
+/// [`Error::Config`] for a `receipt_dir` inside the run;
+/// [`Error::Integrity`] on any difference (the report is logged first);
+/// I/O errors.
+pub fn verify_into(
+    fs: &dyn Fs,
+    run: &Path,
+    check_source: bool,
+    receipt_dir: Option<&Path>,
+) -> Result<VerifyReport> {
     let shown = escape_control(&run.to_string_lossy());
+    if let Some(dir) = receipt_dir {
+        refuse_inside_run(run, dir)?;
+    }
     let manifest_bytes = fs
         .read(&run.join(MANIFEST))
         .map_err(|e| Error::Integrity(format!("{shown}: cannot read {MANIFEST}: {e}")))?;
@@ -159,6 +184,34 @@ pub fn verify(fs: &dyn Fs, run: &Path, check_source: bool) -> Result<VerifyRepor
         )));
     }
 
+    let dir = receipt_dir.unwrap_or(run);
+    write_receipt(fs, &rep, dir)?;
+    log::info!(
+        "verify {shown}: OK, {} files, {} bytes; {VERIFIED} written to {}",
+        rep.files,
+        rep.bytes,
+        escape_control(&dir.to_string_lossy())
+    );
+    Ok(rep)
+}
+
+/// Refuse a receipt folder strictly inside the run: the receipt would be
+/// an extra file at the next verify. The run folder itself is fine.
+fn refuse_inside_run(run: &Path, dir: &Path) -> Result<()> {
+    let (r, d) = (std::path::absolute(run)?, std::path::absolute(dir)?);
+    if d != r && d.starts_with(&r) {
+        return Err(Error::Config(format!(
+            "verify {}: --out {} is inside the run; {VERIFIED} would be an extra file there",
+            escape_control(&run.to_string_lossy()),
+            escape_control(&dir.to_string_lossy())
+        )));
+    }
+    Ok(())
+}
+
+/// Write the `VERIFIED.json` receipt of `rep` into `dir`, creating `dir`
+/// if it is missing.
+fn write_receipt(fs: &dyn Fs, rep: &VerifyReport, dir: &Path) -> Result<()> {
     let receipt = serde_json::json!({
         "result": "ok",
         "tool": "ont-offload",
@@ -172,13 +225,8 @@ pub fn verify(fs: &dyn Fs, run: &Path, check_source: bool) -> Result<VerifyRepor
         "source_checked": rep.source_checked,
     });
     let text = serde_json::to_string_pretty(&receipt).unwrap_or_default() + "\n";
-    super::write_atomic(fs, run, VERIFIED, text.as_bytes())?;
-    log::info!(
-        "verify {shown}: OK, {} files, {} bytes; {VERIFIED} written",
-        rep.files,
-        rep.bytes
-    );
-    Ok(rep)
+    fs.create_dir_all(dir)?;
+    super::write_atomic(fs, dir, VERIFIED, text.as_bytes())
 }
 
 /// Compare another copy of a run (the legacy service's, during a parallel
