@@ -50,6 +50,20 @@ pub fn execute(cli: &Cli) -> Result<()> {
         Command::Run { path, completed } => {
             run_one(&cli.global.config, &RealFs, None, path, *completed, out)
         }
+        Command::Retry {
+            run,
+            all: _,
+            completed,
+            wait,
+        } => retry(
+            &cli.global.config,
+            &RealFs,
+            None,
+            run.as_deref(),
+            *completed,
+            wait,
+            out,
+        ),
         Command::Verify {
             run,
             source,
@@ -301,6 +315,110 @@ pub fn check_config(
         loaded.warnings.len()
     )?;
     Ok(())
+}
+
+/// `retry <run> | --all`: try failed files again. With `watch` running on
+/// the same `state_dir`, a request is handed to it and its answer printed;
+/// otherwise `<run>` is offloaded in the foreground as by `run`.
+///
+/// Implements: SRS-RES-011
+///
+/// # Errors
+/// [`Error::Config`] when the configuration does not load, `--all` is given
+/// without a daemon, the request cannot be written or the daemon does not
+/// answer within `wait`; as [`run_one`] without a daemon.
+#[allow(clippy::too_many_arguments)]
+pub fn retry(
+    config_path: &Path,
+    fs: &dyn Fs,
+    mountinfo: Option<&Path>,
+    run: Option<&Path>,
+    completed: bool,
+    wait: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let wait = humantime::parse_duration(wait)
+        .map_err(|e| Error::Config(format!("--wait {}: {e}", escape_control(wait))))?;
+    let loaded = config::load(config_path, fs)?;
+    let cfg = &loaded.config;
+    let state_dir = &cfg.state_dir.resolved;
+    let shown_state = escape_control(&state_dir.to_string_lossy());
+    let Some(pid) = sched::lock::holder(fs, state_dir) else {
+        let Some(run) = run else {
+            return Err(Error::Config(format!(
+                "no ont-offload is running on state_dir {shown_state}; failed files are tried \
+                 again when `watch` starts. To retry one run now: ont-offload retry RUN"
+            )));
+        };
+        writeln!(
+            out,
+            "no ont-offload is running on state_dir {shown_state}; offloading {} in the foreground",
+            escape_control(&run.to_string_lossy())
+        )?;
+        return run_one(config_path, fs, mountinfo, run, completed, out);
+    };
+    let wanted = run.map(|r| {
+        fs.canonicalize(r)
+            .unwrap_or_else(|_| r.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+    let user = std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .filter(|u| !u.is_empty());
+    let req = sched::retry::Request {
+        run: wanted.clone(),
+        requested_at: journal::now_rfc3339(),
+        user,
+    };
+    let id = sched::retry::submit(fs, state_dir, &req).map_err(|e| {
+        Error::Config(format!(
+            "cannot write a retry request to {shown_state}/{}: {e}. \
+             Run the command as the account of the service (for example with sudo -u)",
+            sched::retry::REQUESTS
+        ))
+    })?;
+    let which = wanted
+        .as_deref()
+        .map_or_else(|| "every run".to_owned(), escape_control);
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(ans) = sched::retry::take_answer(fs, state_dir, &id)? {
+            if ans.files == 0 && ans.runs_failed == 0 {
+                writeln!(
+                    out,
+                    "nothing to retry: no failed files in {which} (ont-offload pid {pid})"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{} failed file(s){} in {} run(s) queued again by ont-offload (pid {pid}):",
+                    ans.files,
+                    if ans.runs_failed > 0 {
+                        format!(" and {} failed run(s)", ans.runs_failed)
+                    } else {
+                        String::new()
+                    },
+                    ans.runs.len()
+                )?;
+                for r in &ans.runs {
+                    writeln!(out, "  {}", escape_control(r))?;
+                }
+                writeln!(out, "follow them with: ont-offload status")?;
+            }
+            return Ok(());
+        }
+        if t0.elapsed() >= wait {
+            return Err(Error::Config(format!(
+                "ont-offload (pid {pid}) did not answer within {}; the request stays in \
+                 {shown_state}/{} and `watch` handles it at its next scan",
+                humantime::format_duration(wait),
+                sched::retry::REQUESTS
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// `run <path> [--completed]`: offload one completed run in the foreground.

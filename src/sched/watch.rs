@@ -34,6 +34,7 @@ use super::notify::Notifier;
 use super::outage::{Event, Tracker};
 use super::pool::{Done, Failure, Job, Outcome, Pool};
 use super::rate::RateLimiter;
+use super::retry;
 use super::{Clock, human};
 
 /// Window over which the current speed in the state snapshot is measured.
@@ -132,6 +133,9 @@ pub struct LiveRun {
     attempts: BTreeMap<String, u32>,
     /// Files that failed for good, with the reason.
     pub failed: BTreeMap<String, String>,
+    /// Size and mtime of each failed file when it failed: a failed file
+    /// whose source changes since is tried again.
+    failed_as: BTreeMap<String, Option<(u64, u64)>>,
     finalising: Option<String>,
     /// The run cannot be completed in this process.
     pub broken: Option<String>,
@@ -276,6 +280,32 @@ fn level_str(level: log::Level) -> &'static str {
 
 fn rel_of(det: &DetectedRun) -> String {
     det.label.clone()
+}
+
+impl LiveRun {
+    /// Mark `rel` failed for good, remembering its source as it is now.
+    fn fail(&mut self, rel: String, reason: String) {
+        let fp = self.life.files.get(&rel).map(|t| (t.size, t.mtime_ns));
+        self.failed_as.insert(rel.clone(), fp);
+        self.failed.insert(rel, reason);
+    }
+
+    /// Failed files whose source changed (or went away) since they failed.
+    fn changed_since_failed(&self) -> Vec<String> {
+        self.failed_as
+            .iter()
+            .filter(|(rel, fp)| self.life.files.get(*rel).map(|t| (t.size, t.mtime_ns)) != **fp)
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    }
+}
+
+/// The alert of a run with failed files.
+fn failed_alert(name: &str, n: usize) -> String {
+    format!(
+        "run {name}: {n} file(s) failed; the run is not completed. \
+         `ont-offload retry {name}` tries them again"
+    )
 }
 
 impl Watcher {
@@ -858,7 +888,7 @@ impl Watcher {
 
     /// Re-select one live run's files, listing only folders that changed.
     ///
-    /// Implements: SRS-RES-009
+    /// Implements: SRS-RES-009, SRS-RES-011
     fn refresh(&mut self, now: Duration, d: DetectedRun) {
         let Some(src) = self.cfg.sources.get(d.source) else {
             return;
@@ -903,6 +933,16 @@ impl Watcher {
                     r.full_checked = false;
                 }
                 r.sel = Some(sel);
+                let changed = r.changed_since_failed();
+                if !changed.is_empty() {
+                    let key = r.det.path.clone();
+                    self.unfail(
+                        &key,
+                        Some(&changed),
+                        false,
+                        "its source changed since it failed",
+                    );
+                }
             }
             Err(e) => {
                 let msg = format!(
@@ -1144,6 +1184,7 @@ impl Watcher {
             inflight: BTreeSet::new(),
             attempts: BTreeMap::new(),
             failed: BTreeMap::new(),
+            failed_as: BTreeMap::new(),
             finalising: None,
             broken: None,
             phase: Phase::Live,
@@ -1441,7 +1482,7 @@ impl Watcher {
 
     /// Act on one finished job.
     ///
-    /// Implements: SRS-RES-001, SRS-STATE-002
+    /// Implements: SRS-RES-001, SRS-STATE-002, SRS-LIVE-002
     ///
     /// # Errors
     /// Journal I/O errors.
@@ -1449,6 +1490,7 @@ impl Watcher {
     pub fn handle(&mut self, o: Outcome, now: Duration) -> Result<()> {
         let key = o.job.run().clone();
         let max_attempts = self.cfg.transfer.max_attempts;
+        let settle = self.cfg.transfer.settle;
         let mut outage: Option<String> = None;
         let mut events: Vec<(Kind, log::Level, Option<String>, String, serde_json::Value)> =
             Vec::new();
@@ -1588,16 +1630,24 @@ impl Watcher {
                                     msg,
                                     json!({"reason": m}),
                                 ));
-                                r.failed.insert(rel, m);
+                                r.fail(rel, m);
                                 self.stats.failed_files += 1;
                                 alert = Some((
                                     format!("failed:{rel_run}"),
                                     Kind::FileFailed,
-                                    format!(
-                                        "run {name}: {} file(s) failed; the run is not completed",
-                                        r.failed.len()
-                                    ),
+                                    failed_alert(&name, r.failed.len()),
                                 ));
+                            }
+                            CopyFail::Changed(m) => {
+                                // Still being written: wait for it to settle
+                                // again; not an attempt.
+                                if let Some(t) = r.life.files.get_mut(&rel) {
+                                    t.since = now;
+                                }
+                                log::info!(
+                                    "run {name}: {shown}: {m}; copied again once unchanged for {}",
+                                    human(settle)
+                                );
                             }
                             other => {
                                 if let CopyFail::Mismatch(m) = &other {
@@ -1624,15 +1674,12 @@ impl Watcher {
                                         msg,
                                         json!({"reason": other.to_string(), "attempts": *n}),
                                     ));
-                                    r.failed.insert(rel, other.to_string());
+                                    r.fail(rel, other.to_string());
                                     self.stats.failed_files += 1;
                                     alert = Some((
                                         format!("failed:{rel_run}"),
                                         Kind::FileFailed,
-                                        format!(
-                                            "run {name}: {} file(s) failed; the run is not completed",
-                                            r.failed.len()
-                                        ),
+                                        failed_alert(&name, r.failed.len()),
                                     ));
                                 } else {
                                     log::warn!(
@@ -1713,6 +1760,153 @@ impl Watcher {
             self.outage_failure(now, &reason);
         }
         Ok(())
+    }
+
+    /// Try failed files of a run again: those in `only`, or all of them,
+    /// and with `whole_run` also a run that failed as a whole (claim,
+    /// withdraw, finalise). Returns the files and whether the run was
+    /// failed as a whole.
+    ///
+    /// Implements: SRS-RES-011
+    fn unfail(
+        &mut self,
+        key: &Path,
+        only: Option<&[String]>,
+        whole_run: bool,
+        why: &str,
+    ) -> (usize, bool) {
+        let Some(r) = self.runs.get_mut(key) else {
+            return (0, false);
+        };
+        let rel_run = rel_of(&r.det);
+        let name = escape_control(&rel_run);
+        let files: Vec<String> = match only {
+            Some(list) => list
+                .iter()
+                .filter(|f| r.failed.contains_key(*f))
+                .cloned()
+                .collect(),
+            None => r.failed.keys().cloned().collect(),
+        };
+        let mut events = Vec::new();
+        for rel in &files {
+            let reason = r.failed.remove(rel).unwrap_or_default();
+            r.failed_as.remove(rel);
+            r.attempts.remove(rel);
+            events.push((
+                Some(rel.clone()),
+                format!(
+                    "run {name}: {}: tried again ({why}); it had failed: {}",
+                    escape_control(rel),
+                    escape_control(&reason)
+                ),
+                json!({"reason": why, "failed_with": reason}),
+            ));
+        }
+        let mut was_broken = false;
+        if whole_run {
+            if let Some(reason) = r.broken.take() {
+                was_broken = true;
+                r.gate = match r.gate {
+                    Gate::Claiming => Gate::Claim,
+                    Gate::Withdrawing => Gate::Withdraw,
+                    g => g,
+                };
+                r.finalising = None;
+                events.push((
+                    None,
+                    format!(
+                        "run {name}: tried again ({why}); it had failed: {}",
+                        escape_control(&reason)
+                    ),
+                    json!({"reason": why, "failed_with": reason}),
+                ));
+            }
+        }
+        let none_left = r.failed.is_empty();
+        for (file, msg, data) in events {
+            self.emit(
+                Kind::Retried,
+                log::Level::Info,
+                Some(&rel_run),
+                file.as_deref(),
+                &msg,
+                data,
+            );
+        }
+        if none_left {
+            self.clear(&format!("failed:{rel_run}"));
+        }
+        if was_broken {
+            self.clear(&format!("run:{rel_run}"));
+        }
+        (files.len(), was_broken)
+    }
+
+    /// Handle `ont-offload retry` requests waiting in `state_dir/requests`.
+    ///
+    /// Implements: SRS-RES-011
+    fn retry_requests(&mut self) {
+        let state_dir = self.cfg.state_dir.resolved.clone();
+        let pending = match retry::pending(&*self.fs, &state_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                self.warn_once(&format!("cannot read retry requests: {e}"));
+                return;
+            }
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for p in pending {
+            let req = match p.request {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(
+                        "retry request {}: {}; ignored",
+                        escape_control(&p.id),
+                        escape_control(&e)
+                    );
+                    let _ = retry::drop_request(&*self.fs, &state_dir, &p.id);
+                    continue;
+                }
+            };
+            let keys: Vec<PathBuf> = self
+                .runs
+                .iter()
+                .filter(|(k, r)| retry::matches(req.run.as_deref(), k, &rel_of(&r.det)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let who = req.user.as_deref().map_or_else(
+                || "ont-offload retry".to_owned(),
+                |u| format!("ont-offload retry by {}", escape_control(u)),
+            );
+            let mut ans = retry::Answer {
+                answered_at: journal::now_rfc3339(),
+                ..retry::Answer::default()
+            };
+            for k in keys {
+                let (files, broken) = self.unfail(&k, None, true, &who);
+                if files > 0 || broken {
+                    if let Some(r) = self.runs.get(&k) {
+                        ans.runs.push(rel_of(&r.det));
+                    }
+                    ans.files += files;
+                    ans.runs_failed += usize::from(broken);
+                }
+            }
+            log::info!(
+                "retry request {} ({}): {} file(s) in {} run(s) tried again",
+                escape_control(&p.id),
+                escape_control(req.run.as_deref().unwrap_or("all runs")),
+                ans.files,
+                ans.runs.len()
+            );
+            if let Err(e) = retry::answer(&*self.fs, &state_dir, &p.id, &ans) {
+                log::warn!("cannot answer retry request {}: {e}", escape_control(&p.id));
+            }
+        }
+        retry::expire_answers(&*self.fs, &state_dir, SystemTime::now());
     }
 
     /// Move a completed run out of the live set: its journal, selection and
@@ -2321,6 +2515,9 @@ impl Watcher {
         }
         while let Some(o) = self.pool.recv_timeout(Duration::ZERO) {
             self.handle(o, now)?;
+        }
+        if self.last_scan.is_some() {
+            self.retry_requests();
         }
         self.probe_step(now)?;
         let backlog = self.backlog();

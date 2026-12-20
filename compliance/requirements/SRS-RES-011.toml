@@ -1,0 +1,13 @@
+id = "SRS-RES-011"
+type = "requirement"
+title = "Failed files tried again"
+status = "draft"
+release = "v0.10"
+text = """
+Under watch, tries a failed file again, without a restart, when its source size or modification time changes after it failed, and when an operator asks with ont-offload retry RUN (or retry --all). The request is a file in state_dir/requests that the daemon answers with the runs and files it queued again; a run that failed as a whole (claim, withdraw, finalise) is tried again too. Each retry is recorded as a retried event with the reason and the earlier failure, and the failed alert of the run is cleared once no failed file is left. Without a running daemon, retry RUN offloads the run in the foreground as run does; retry --all is refused.
+"""
+verification = "Fake-clock tests: a failed file is tried again after its source changes and the run completes; a retry request clears failed files and the run failure, is answered and removed, and matches runs by source folder, relative path or name; integration test: retry without a daemon offloads the run, retry --all without a daemon exits 2"
+
+[links]
+allocated_to = ["SWI-SCHED", "SWI-CLI"]
+mitigates = ["HAZ-007"]

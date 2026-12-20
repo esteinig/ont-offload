@@ -67,7 +67,8 @@
         "deletion_refused",
         "deletion_stopped",
         "records_space_low",
-        "records_space_ok"
+        "records_space_ok",
+        "retried"
       ]
     },
     "level": {

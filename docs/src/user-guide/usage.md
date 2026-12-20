@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | `ont-offload watch [--until-idle]` | Daemon: discover runs under the source root, copy live and completed runs; see [Running the daemon](watch.md) | v0.3 |
 | `ont-offload run <path> [--completed]` | Copy one completed run in the foreground; see [Offloading a run](offload.md) | v0.2 |
+| `ont-offload retry <run> \| --all [--completed] [--wait 30s]` | Try failed files (and failed runs) again: handed to the running `watch` without a restart, or, with no daemon, `<run>` is offloaded in the foreground like `run`; see [Trying failed files again](watch.md#trying-failed-files-again) | v0.10 |
 | `ont-offload verify <run> [--source] [--out <folder>]` | Re-hash a destination run against its manifest; writes `VERIFIED.json` into the run, or into `--out` (v0.10) | v0.2 |
 | `ont-offload verify <run> --against <folder>` | Check another copy of the run (the legacy service's, in a [parallel run](deployment.md#6-parallel-run-beside-the-legacy-service)) against the run's manifest; writes nothing | v0.7 |
 | `ont-offload status [--json]` | Print the live state that `watch` keeps in `state_dir/state.json`; see [Live state and status](watch.md#live-state-and-status) | v0.4 |

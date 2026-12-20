@@ -380,11 +380,14 @@ pub enum Kind {
     RecordsSpaceLow,
     /// Free space for the records is above `state.free_alert` again.
     RecordsSpaceOk,
+    /// A failed file or run is tried again: `ont-offload retry`, or the
+    /// file's source changed since it failed.
+    Retried,
 }
 
 impl Kind {
     /// Every kind, in the order of the schema.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Started,
         Self::DestinationOk,
         Self::RunDiscovered,
@@ -417,6 +420,7 @@ impl Kind {
         Self::DeletionStopped,
         Self::RecordsSpaceLow,
         Self::RecordsSpaceOk,
+        Self::Retried,
     ];
 
     /// Events that need a person: `notify_command` runs for these.

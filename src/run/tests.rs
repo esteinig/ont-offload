@@ -791,7 +791,7 @@ fn source_change_during_copy_discards_the_copy() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, CopyFail::Retry(ref m) if m.contains("source changed")),
+        matches!(err, CopyFail::Changed(ref m) if m.contains("source changed")),
         "{err}"
     );
     assert!(!dest.exists());

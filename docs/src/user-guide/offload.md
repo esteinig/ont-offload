@@ -60,7 +60,8 @@ With `sample` or `run`, two runs can map to the same folder (two experiments wit
 - **Share unmounted, sentinel missing, wrong filesystem, same device as the source, or `dest_root` pointing elsewhere:** nothing is written and the command exits with 2. If this happens during a copy, writes stop within one chunk.
 - **Share fails mid-run (EIO, ESTALE, timeouts):** exits with 75; committed files are kept and the next attempt resumes.
 - **A file on the share that ont-offload did not write:** never overwritten; the file fails (exit 3). With `on_existing = "hash"`, an identical file is adopted instead.
-- **Source changed during the copy, short write, read-back mismatch:** retried up to `max_attempts`.
+- **Source changed during the copy, short write, read-back mismatch:** retried up to `max_attempts`. Under `watch`, a source that changed during the copy is not counted: the file is still being written, and it is copied again once it has not changed for `settle` (see [Errors by class](watch.md#errors-by-class)).
+- **A file failed:** run the same command again once the cause is fixed, or use `ont-offload retry <run>`, which hands the run to `watch` when it is running (see [Trying failed files again](watch.md#trying-failed-files-again)).
 
 ## Verifying on the storage side
 

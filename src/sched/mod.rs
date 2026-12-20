@@ -13,6 +13,7 @@ pub mod notify;
 pub mod outage;
 pub mod pool;
 pub mod rate;
+pub mod retry;
 pub mod watch;
 
 #[cfg(test)]

@@ -1767,3 +1767,240 @@ fn runs_and_user_datasets_offload_side_by_side_and_only_runs_are_deleted() {
     );
     env.matches_simulator(&run);
 }
+
+// ---------------------------------------------------------------------------
+// Files that change during the copy; failed files tried again
+// ---------------------------------------------------------------------------
+
+fn append(p: &Path, line: &str) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+    f.write_all(line.as_bytes()).unwrap();
+}
+
+/// A file that MinKNOW keeps appending to (the adaptive sampling CSV)
+/// changes during every copy, more often than `max_attempts`: it is
+/// copied again once it has settled and never fails.
+///
+/// Verifies: SRS-LIVE-002, SRS-STATE-002
+#[test]
+fn a_file_that_changes_during_every_copy_waits_and_never_fails() {
+    let env = Env::new();
+    let run = one_completed_run(&env);
+    let cfg = env.cfg(
+        "",
+        "[transfer]\nmax_attempts = 2\nsettle = \"30s\"\nsettle_after_complete = \"1h\"\n",
+    );
+    let mut w = env.watcher(cfg);
+    // Everything else is copied first; the run waits in settling.
+    steps(&env, &mut w, 0, 300, 10);
+    let csv = run
+        .join("other_reports")
+        .join("adaptive_sampling_PAW00001_abcd1234.csv");
+    std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+    std::fs::write(&csv, "batch_time,read_number,decision\n").unwrap();
+    // Each copy of the CSV is slow enough to append to it meanwhile.
+    env.fs.add(Rule::always(
+        Op::OpenRead,
+        "adaptive_sampling_",
+        Fault::Delay(Duration::from_millis(300)),
+    ));
+    let mut changed = 0;
+    let mut t = 310;
+    while changed < 5 {
+        env.clock.set(s(t));
+        w.step(s(t)).unwrap();
+        if w.in_flight() > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+            append(&csv, &format!("{t},{changed},stop_receiving\n"));
+            changed += 1;
+        }
+        w.quiesce(s(t), s(20)).unwrap();
+        t += 40;
+        assert!(t < 3000, "the CSV was never picked up");
+    }
+    assert_eq!(w.stats.failed_files, 0, "{:?}", w.stats);
+    assert!(!kinds(&env).contains(&Kind::FileFailed));
+    // It stops changing: copied with its final content, and the run completes.
+    steps(&env, &mut w, t, t + 4000, 60);
+    assert_eq!(w.stats.failed_files, 0);
+    assert_eq!(w.stats.completed_runs, 1, "{:?}", w.stats);
+    let copied = env
+        .dest_of(&run)
+        .join("other_reports")
+        .join("adaptive_sampling_PAW00001_abcd1234.csv");
+    assert_eq!(std::fs::read(copied).unwrap(), std::fs::read(&csv).unwrap());
+    assert!(env.dest_of(&run).join(COMPLETE).exists());
+}
+
+/// Fail the final summary for good with a permission error and return
+/// the watcher and the clock reading reached.
+fn failed_final_summary(env: &Env, cfg: Config) -> (Watcher, u64) {
+    env.fs.add(Rule::always(
+        Op::CreateNew,
+        ".final_summary_",
+        Fault::Errno(errno::EACCES),
+    ));
+    let mut w = env.watcher(cfg);
+    let mut t = 0;
+    while !w.idle() && t < 3600 {
+        env.clock.set(s(t));
+        w.step(s(t)).unwrap();
+        w.quiesce(s(t), s(20)).unwrap();
+        t += 30;
+    }
+    assert_eq!(w.stats.failed_files, 1, "{:?}", w.stats);
+    assert_eq!(w.stats.completed_runs, 0);
+    let snap = w.snapshot(s(t));
+    assert!(
+        snap.alerts
+            .iter()
+            .any(|a| a.kind == Kind::FileFailed && a.message.contains("ont-offload retry")),
+        "{:?}",
+        snap.alerts
+    );
+    env.fs.clear();
+    env.base_rules();
+    (w, t)
+}
+
+/// Verifies: SRS-RES-011, SRS-STATE-002
+#[test]
+fn a_failed_file_is_tried_again_when_its_source_changes() {
+    let env = Env::new();
+    let run = one_completed_run(&env);
+    let cfg = env.cfg(
+        "",
+        "[transfer]\nmax_attempts = 2\nsettle_after_complete = \"1m\"\n",
+    );
+    let (mut w, t) = failed_final_summary(&env, cfg);
+    // The cause is gone but the source is unchanged: nothing happens.
+    steps(&env, &mut w, t, t + 600, 30);
+    assert_eq!(w.stats.completed_runs, 0);
+    // MinKNOW rewrites the final summary: it is tried again.
+    let summary = std::fs::read_dir(&run)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("final_summary_")
+        })
+        .unwrap();
+    append(&summary, "rewritten=1\n");
+    steps(&env, &mut w, t + 630, t + 1500, 30);
+    assert_eq!(w.stats.completed_runs, 1, "{:?}", w.stats);
+    let ev = events(&env);
+    let retried: Vec<_> = ev.iter().filter(|e| e.kind == Kind::Retried).collect();
+    assert_eq!(retried.len(), 1, "{retried:?}");
+    assert!(
+        retried[0].message.contains("its source changed"),
+        "{}",
+        retried[0].message
+    );
+    assert!(
+        retried[0]
+            .file
+            .as_deref()
+            .unwrap()
+            .starts_with("final_summary_")
+    );
+    let snap = w.snapshot(s(t + 1500));
+    assert!(snap.alerts.is_empty(), "{:?}", snap.alerts);
+    env.matches_simulator_except(&run, &[], &[&summary]);
+    assert_schema_valid(&mut w, &env, s(t + 1500));
+}
+
+/// Verifies: SRS-RES-011, SRS-STATE-002
+#[test]
+fn a_retry_request_queues_failed_files_again_and_is_answered() {
+    use super::retry::{self, Request};
+    let env = Env::new();
+    let run = one_completed_run(&env);
+    let cfg = env.cfg(
+        "",
+        "[transfer]\nmax_attempts = 2\nsettle_after_complete = \"1m\"\n",
+    );
+    let state_dir = cfg.state_dir.resolved.clone();
+    let (mut w, t) = failed_final_summary(&env, cfg);
+    let req = |run: Option<&str>| Request {
+        run: run.map(str::to_owned),
+        requested_at: "2026-12-20T00:00:00Z".into(),
+        user: Some("operator".into()),
+    };
+    // A request for another run matches nothing and is answered empty.
+    let other = retry::submit(&RealFs, &state_dir, &req(Some("no_such_run"))).unwrap();
+    // A request that does not parse is dropped.
+    std::fs::write(state_dir.join("requests").join("retry-bad.json"), "{").unwrap();
+    steps(&env, &mut w, t, t, 30);
+    let ans = retry::take_answer(&RealFs, &state_dir, &other)
+        .unwrap()
+        .unwrap();
+    assert_eq!((ans.files, ans.runs.len()), (0, 0));
+    assert!(retry::pending(&RealFs, &state_dir).unwrap().is_empty());
+    assert_eq!(w.stats.completed_runs, 0);
+    // The run by its folder name.
+    let name = run.file_name().unwrap().to_string_lossy().into_owned();
+    let id = retry::submit(&RealFs, &state_dir, &req(Some(&name))).unwrap();
+    steps(&env, &mut w, t + 30, t + 900, 30);
+    let ans = retry::take_answer(&RealFs, &state_dir, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ans.files, 1);
+    assert_eq!(ans.runs_failed, 0);
+    assert_eq!(ans.runs.len(), 1);
+    assert!(run.ends_with(&ans.runs[0]), "{:?}", ans.runs);
+    assert_eq!(w.stats.completed_runs, 1, "{:?}", w.stats);
+    let ev = events(&env);
+    let retried: Vec<_> = ev.iter().filter(|e| e.kind == Kind::Retried).collect();
+    assert_eq!(retried.len(), 1);
+    assert!(
+        retried[0].message.contains("by operator"),
+        "{}",
+        retried[0].message
+    );
+    env.matches_simulator(&run);
+    assert_schema_valid(&mut w, &env, s(t + 900));
+}
+
+/// Verifies: SRS-RES-011
+#[test]
+fn a_retry_request_tries_a_failed_run_again() {
+    use super::retry::{self, Request};
+    let env = Env::new();
+    let run = one_completed_run(&env);
+    let cfg = env.cfg("", "[transfer]\nsettle_after_complete = \"1m\"\n");
+    let state_dir = cfg.state_dir.resolved.clone();
+    // The claim file cannot be written: the run fails as a whole.
+    env.fs.add(Rule::always(
+        Op::CreateNew,
+        ".ont-offload-claim",
+        Fault::Errno(errno::EACCES),
+    ));
+    let mut w = env.watcher(cfg);
+    steps(&env, &mut w, 0, 300, 30);
+    assert_eq!(w.stats.failed_runs, 1, "{:?}", w.stats);
+    assert!(w.idle());
+    env.fs.clear();
+    env.base_rules();
+    // Every run.
+    let id = retry::submit(
+        &RealFs,
+        &state_dir,
+        &Request {
+            run: None,
+            requested_at: "2026-12-20T00:00:00Z".into(),
+            user: None,
+        },
+    )
+    .unwrap();
+    steps(&env, &mut w, 330, 1500, 30);
+    let ans = retry::take_answer(&RealFs, &state_dir, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((ans.files, ans.runs_failed), (0, 1));
+    assert_eq!(w.stats.completed_runs, 1, "{:?}", w.stats);
+    assert!(w.snapshot(s(1500)).alerts.is_empty());
+    env.matches_simulator(&run);
+}

@@ -68,11 +68,34 @@ If `watch` starts while the share is not mounted, it starts in the outage state 
 | --- | --- | --- |
 | Transient | EIO, ESTALE, ENOTCONN, ETIMEDOUT, guard failure | Pause everything; outage handling above; not counted as an attempt |
 | Capacity | ENOSPC, EDQUOT, free space below `min_free` | Pause and alert (`capacity_low`) like an outage; resume when space is back |
-| Integrity | Source changed during the copy, size or read-back mismatch | Retry the file, up to `transfer.max_attempts`; a mismatch is reported as `integrity_mismatch` |
+| Still written | Source changed during the copy (a file MinKNOW appends to, such as the adaptive sampling CSV) | Discard the copy and wait until the file has not changed for `transfer.settle`, then copy it again; not counted as an attempt, so such a file never fails |
+| Integrity | Size or read-back mismatch | Retry the file, up to `transfer.max_attempts`; reported as `integrity_mismatch` |
 | Permanent | Permission denied, anything else | Retry up to `transfer.max_attempts`, then the file fails and its run is not completed |
 | Conflict | A file on the share that ont-offload did not write | The file fails at once (or is adopted with `on_existing = "hash"`) |
 
-Failed files are tried again after a restart.
+A failed file is tried again when its source changes (size or modification time), when an operator asks with `ont-offload retry`, and after a restart.
+
+## Trying failed files again
+
+A file that failed for good keeps its run from completing, and raises a `file_failed` alert that names the command to use. Once the cause is fixed (permissions, a foreign file moved away on the share), ask the running daemon to try again:
+
+```sh
+sudo -u ont-offload ont-offload retry /data/exp1/s1/20261113_1200_1A_PAW00001_abcd1234
+sudo -u ont-offload ont-offload retry --all
+```
+
+The run can be named by its source folder, its path below the source root (as `status` shows it) or its folder name. `retry` leaves a request in `state_dir/requests/`; at its next step `watch` queues the run's failed files again, also tries again a run that failed as a whole (claim, withdraw or finalise), records a `retried` event for each and clears the alert once nothing has failed. The command prints what the daemon queued:
+
+```text
+$ ont-offload retry 20261113_1200_1A_PAW00001_abcd1234
+1 failed file(s) in 1 run(s) queued again by ont-offload (pid 2213):
+  exp1/s1/20261113_1200_1A_PAW00001_abcd1234
+follow them with: ont-offload status
+```
+
+Run it as the service account: it needs write access to `state_dir`. When no answer comes within `--wait` (default 30 s), it exits with 2 and the request stays for `watch` to handle. When no daemon is running on the state folder, `retry <run>` offloads the run in the foreground like `run` (`--completed` as for `run`), and `retry --all` is refused: a starting `watch` tries every failed file again anyway.
+
+A file whose source changes after it failed is tried again without asking, for example a final summary that MinKNOW rewrites.
 
 ## Stalls
 
@@ -119,6 +142,7 @@ Every state change is also appended to `state_dir/events.jsonl`, one JSON object
 | `started`, `destination_ok` | `watch` started; the first destination check passed |
 | `run_discovered`, `run_state_changed`, `run_complete`, `run_reopened`, `run_failed`, `run_retired` | A run's life, from detection to the end of its watch window |
 | `file_committed`, `file_failed`, `integrity_mismatch` | One file |
+| `retried` | A failed file or run is tried again: `ont-offload retry`, or the file's source changed since it failed |
 | `paused`, `resumed`, `guard_failed`, `capacity_low`, `capacity_ok` | Writes stopped or started again, and why |
 | `outage_started`, `outage_summary`, `outage_warning`, `outage_alert`, `outage_reminder`, `outage_recovering`, `outage_ended` | A share outage |
 | `worker_stalled`, `source_space_low`, `source_space_ok` | A stuck worker; the sequencer's own disk below `outage.source_free_alert` |

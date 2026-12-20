@@ -4,10 +4,10 @@ title = "Source changed during copy"
 status = "draft"
 release = "v0.2"
 text = """
-Discards a copy whose source changed during the copy and requeues the file.
+Discards a copy whose source changed during the copy and requeues the file. Under watch the file waits for transfer.settle without changes again and the change is not counted against transfer.max_attempts, so a file that is still being written (adaptive sampling CSV, sequencing summary) never fails for changing; run counts it as an attempt.
 """
-verification = "Fault test: append during copy"
+verification = "Fault test: append during copy; fake-clock test: a file that changes during every copy is not failed and is committed once it stops changing"
 
 [links]
-allocated_to = ["SWI-COPY"]
+allocated_to = ["SWI-COPY", "SWI-SCHED"]
 mitigates = ["HAZ-005"]

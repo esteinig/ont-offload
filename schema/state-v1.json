@@ -38,7 +38,8 @@
         "deletion_refused",
         "deletion_stopped",
         "records_space_low",
-        "records_space_ok"
+        "records_space_ok",
+        "retried"
       ],
       "description": "Event kind, as in events.jsonl."
     },

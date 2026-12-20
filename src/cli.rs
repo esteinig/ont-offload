@@ -101,6 +101,27 @@ pub enum Command {
         #[arg(long)]
         completed: bool,
     },
+    /// Try the failed files of a run again (or of every run with --all).
+    ///
+    /// With `watch` running, the request is handed to the daemon, which
+    /// queues the files again without a restart. Without it, the run is
+    /// offloaded in the foreground like `run`.
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["run", "all"])))]
+    Retry {
+        /// Run folder on the source (or its path below the source root, or
+        /// its folder name, when the daemon is running).
+        run: Option<PathBuf>,
+        /// Every run with failed files (needs the daemon).
+        #[arg(long)]
+        all: bool,
+        /// Without the daemon: treat the run as finished even without a
+        /// complete marker, as `run --completed`.
+        #[arg(long, requires = "run")]
+        completed: bool,
+        /// How long to wait for the daemon's answer.
+        #[arg(long, default_value = "30s", value_name = "DURATION")]
+        wait: String,
+    },
     /// Re-hash a run on the destination against its manifest.
     Verify {
         /// Run folder on the destination.
@@ -443,6 +464,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Watch { .. } => "watch",
+            Self::Retry { .. } => "retry",
             Self::Run { .. } => "run",
             Self::Verify { .. } => "verify",
             Self::Status { .. } => "status",
@@ -457,9 +479,11 @@ impl Command {
 
     /// Release in which this command is planned (see the staged implementation plan).
     #[must_use]
+    #[allow(clippy::match_same_arms)]
     pub fn planned(&self) -> &'static str {
         match self {
             Self::CheckConfig => "v0.1",
+            Self::Retry { .. } => "v0.10",
             Self::Run { .. } | Self::Verify { .. } => "v0.2",
             Self::Watch { .. } => "v0.3",
             Self::Status { .. } | Self::Bench { .. } => "v0.4",
@@ -483,10 +507,14 @@ mod tests {
 
     /// Verifies: SRS-CLI-001
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_every_subcommand() {
         for args in [
             vec!["ont-offload", "watch"],
             vec!["ont-offload", "watch", "--until-idle"],
+            vec!["ont-offload", "retry", "/data/exp1/s1/RUN"],
+            vec!["ont-offload", "retry", "--all", "--wait", "1m"],
+            vec!["ont-offload", "retry", "RUN", "--completed"],
             vec!["ont-offload", "run", "/data/x", "--completed"],
             vec!["ont-offload", "verify", "/mnt/x", "--source"],
             vec!["ont-offload", "verify", "/mnt/x", "--out", "/tmp/receipts"],

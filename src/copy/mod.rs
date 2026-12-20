@@ -115,11 +115,12 @@ pub struct Copied {
 /// Why a copy did not commit.
 #[derive(Debug)]
 pub enum CopyFail {
-    /// The source changed during the copy, or a check failed in a way a new
-    /// attempt can fix (short write, read-back mismatch).
-    Retry(String),
+    /// The source changed while it was copied: it is still being written.
+    /// `watch` waits for it to settle again and does not count an attempt;
+    /// `run` counts it as an attempt and tries again.
+    Changed(String),
     /// What reached the destination differs from what was read (size
-    /// check or read-back); retried like [`CopyFail::Retry`] and reported
+    /// check or read-back); retried up to `max_attempts` and reported
     /// as an integrity mismatch.
     Mismatch(String),
     /// A destination file that ont-offload did not write is in the way.
@@ -135,7 +136,7 @@ pub enum CopyFail {
 impl std::fmt::Display for CopyFail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Retry(m) | Self::Mismatch(m) | Self::Conflict(m) => f.write_str(m),
+            Self::Changed(m) | Self::Mismatch(m) | Self::Conflict(m) => f.write_str(m),
             Self::Paused => f.write_str("paused"),
             Self::Guard(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "{e}"),
@@ -309,7 +310,7 @@ pub fn copy_file_with(
 
         let s1 = fs.symlink_metadata(src)?;
         if s1.len != s0.len || s1.modified != s0.modified || total != s0.len {
-            return Err(CopyFail::Retry(format!(
+            return Err(CopyFail::Changed(format!(
                 "source changed during the copy ({} -> {} bytes, {} read)",
                 s0.len, s1.len, total
             )));

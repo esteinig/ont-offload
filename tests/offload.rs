@@ -389,3 +389,107 @@ fn legacy_copies_are_compared_with_our_manifests() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("DIFFERS"));
     assert!(!dest.join("VERIFIED.json").exists());
 }
+
+/// Without a daemon, `retry RUN` offloads the run in the foreground and
+/// `retry --all` is refused.
+///
+/// Verifies: SRS-RES-011, SRS-CLI-004
+#[test]
+fn retry_without_a_daemon_offloads_the_run_in_the_foreground() {
+    let Some(env) = Env::new(true) else { return };
+    let run = env.simulate();
+    env.cmd(&["retry", "--all"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no ont-offload is running"));
+    env.cmd(&["retry", run.to_str().expect("utf8")])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("in the foreground").and(predicate::str::contains("COMPLETE")),
+        );
+    assert!(env.dest_of(&run).join("COMPLETE").is_file());
+}
+
+/// A process that is killed when the test ends.
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// With a daemon holding the state folder, `retry` leaves a request,
+/// prints the daemon's answer, and exits 2 when no answer comes in time.
+///
+/// Verifies: SRS-RES-011
+#[test]
+fn retry_hands_the_request_to_the_running_daemon() {
+    use ont_offload::sched::retry;
+    let Some(env) = Env::new(true) else { return };
+    let run = env.simulate();
+    let state = env.dir.path().join("state");
+    // A live process that is not this one stands in for the daemon.
+    let daemon = Daemon(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep"),
+    );
+    std::fs::write(
+        state.join(ont_offload::sched::lock::LOCK),
+        format!("{}\n", daemon.0.id()),
+    )
+    .expect("lock");
+
+    // Nobody answers: exit 2 and the request stays for `watch`.
+    env.cmd(&["retry", "--all", "--wait", "1s"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("did not answer"));
+    let left = retry::pending(&ont_offload::fsio::RealFs, &state).expect("pending");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].request.as_ref().expect("parses").run, None);
+    retry::drop_request(&ont_offload::fsio::RealFs, &state, &left[0].id).expect("drop");
+
+    // The "daemon" answers.
+    let st = state.clone();
+    let answering = std::thread::spawn(move || {
+        for _ in 0..200 {
+            let p = retry::pending(&ont_offload::fsio::RealFs, &st).expect("pending");
+            if let Some(p) = p.first() {
+                let req = p.request.clone().expect("parses");
+                retry::answer(
+                    &ont_offload::fsio::RealFs,
+                    &st,
+                    &p.id,
+                    &retry::Answer {
+                        runs: vec!["exp1/s1/RUN".into()],
+                        files: 1,
+                        runs_failed: 0,
+                        answered_at: "2026-12-20T00:00:00Z".into(),
+                    },
+                )
+                .expect("answer");
+                return req;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("no request");
+    });
+    env.cmd(&["retry", run.to_str().expect("utf8")])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("1 failed file(s) in 1 run(s) queued again")
+                .and(predicate::str::contains("exp1/s1/RUN")),
+        );
+    let req = answering.join().expect("answered");
+    let canonical = std::fs::canonicalize(&run).expect("canonical");
+    assert_eq!(req.run.as_deref(), canonical.to_str());
+    // Nothing was copied by the command itself.
+    assert!(!env.dest_of(&run).exists());
+    drop(daemon);
+}

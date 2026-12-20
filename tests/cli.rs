@@ -51,6 +51,7 @@ fn every_command_is_implemented() {
         vec!["check-config"],
         vec!["watch"],
         vec!["run", "/nonexistent"],
+        vec!["retry", "--all"],
     ] {
         bin()
             .args(["--config", "/nonexistent/config.toml"])

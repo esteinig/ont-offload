@@ -26,6 +26,15 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+/// The pid of another live process that holds the lock of `state_dir`,
+/// without taking it.
+#[must_use]
+pub fn holder(fs: &dyn Fs, state_dir: &Path) -> Option<u32> {
+    let text = fs.read(&state_dir.join(LOCK)).ok()?;
+    let pid = String::from_utf8_lossy(&text).trim().parse::<u32>().ok()?;
+    (pid != std::process::id() && alive(pid)).then_some(pid)
+}
+
 impl InstanceLock {
     /// Take the lock, or fail when another live process holds it. A lock
     /// left by a process that no longer exists is taken over.
